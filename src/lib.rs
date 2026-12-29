@@ -136,6 +136,7 @@ pub mod outgoing;
 mod properties;
 mod re;
 mod representation;
+mod rpc_pool;
 pub mod runes;
 mod satscard;
 pub mod settings;

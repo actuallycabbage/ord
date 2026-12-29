@@ -196,7 +196,10 @@ impl<T> BitcoinCoreRpcResultExt<T> for Result<T, bitcoincore_rpc::Error> {
 }
 
 pub struct Index {
+  // The updater and reorg checks must still reach Core when all read
+  // connections are checked out by the server.
   pub(crate) client: Client,
+  read_clients: r2d2::Pool<rpc_pool::Manager>,
   database: Database,
   durability: redb::Durability,
   event_sender: Option<tokio::sync::mpsc::Sender<Event>>,
@@ -457,6 +460,7 @@ impl Index {
     Ok(Self {
       genesis_block_coinbase_txid: genesis_block_coinbase_transaction.compute_txid(),
       client,
+      read_clients: rpc_pool::new(settings)?,
       database,
       durability,
       event_sender,
@@ -1201,7 +1205,11 @@ impl Index {
   }
 
   pub fn block_header(&self, hash: BlockHash) -> Result<Option<Header>> {
-    self.client.get_block_header(&hash).into_option()
+    self
+      .read_clients
+      .get()?
+      .get_block_header(&hash)
+      .into_option()
   }
 
   pub fn block_header_at_height(&self, height: Height) -> Result<Option<Header>> {
@@ -1219,30 +1227,38 @@ impl Index {
   }
 
   pub fn block_header_info(&self, hash: BlockHash) -> Result<Option<GetBlockHeaderResult>> {
-    self.client.get_block_header_info(&hash).into_option()
+    self
+      .read_clients
+      .get()?
+      .get_block_header_info(&hash)
+      .into_option()
   }
 
   pub fn block_stats(&self, height: u64) -> Result<Option<GetBlockStatsResult>> {
-    self.client.get_block_stats(height).into_option()
+    self
+      .read_clients
+      .get()?
+      .get_block_stats(height)
+      .into_option()
   }
 
   pub fn get_block_by_height(&self, height: u32) -> Result<Option<Block>> {
+    let client = self.read_clients.get()?;
     Ok(
-      self
-        .client
+      client
         .get_block_hash(height.into())
         .into_option()?
-        .map(|hash| self.client.get_block(&hash))
+        .map(|hash| client.get_block(&hash))
         .transpose()?,
     )
   }
 
   pub fn get_block_by_hash(&self, hash: BlockHash) -> Result<Option<Block>> {
-    self.client.get_block(&hash).into_option()
+    self.read_clients.get()?.get_block(&hash).into_option()
   }
 
   pub fn get_block_hex(&self, hash: BlockHash) -> Result<Option<String>> {
-    self.client.get_block_hex(&hash).into_option()
+    self.read_clients.get()?.get_block_hex(&hash).into_option()
   }
 
   pub fn get_collections_paginated(
@@ -1750,15 +1766,21 @@ impl Index {
       return Ok(Some((output.clone(), self.block_count()?)));
     }
 
-    Ok(self.client.get_tx_out_ext(outpoint)?.map(|info| {
-      (
-        TxOut {
-          value: info.value,
-          script_pubkey: info.script_pub_key.hex,
-        },
-        info.confirmations,
-      )
-    }))
+    Ok(
+      self
+        .read_clients
+        .get()?
+        .get_tx_out_ext(outpoint)?
+        .map(|info| {
+          (
+            TxOut {
+              value: info.value,
+              script_pubkey: info.script_pub_key.hex,
+            },
+            info.confirmations,
+          )
+        }),
+    )
   }
 
   fn get_transaction_info(&self, txid: Txid) -> Result<Option<(Transaction, Option<u32>)>> {
@@ -1771,7 +1793,8 @@ impl Index {
 
     Ok(
       self
-        .client
+        .read_clients
+        .get()?
         .get_raw_transaction_info_ext(txid)?
         .map(|info| (info.hex, info.confirmations)),
     )
@@ -1792,7 +1815,11 @@ impl Index {
       return Ok(Some(consensus::encode::deserialize(transaction.value())?));
     }
 
-    self.client.get_raw_transaction(&txid, None).into_option()
+    self
+      .read_clients
+      .get()?
+      .get_raw_transaction(&txid, None)
+      .into_option()
   }
 
   pub fn get_transaction_hex_recursive(&self, txid: Txid) -> Result<Option<String>> {
@@ -1803,7 +1830,8 @@ impl Index {
     }
 
     self
-      .client
+      .read_clients
+      .get()?
       .get_raw_transaction_hex(&txid, None)
       .into_option()
   }
@@ -1929,7 +1957,7 @@ impl Index {
             .get(&outpoint.store())?
             .is_none()
         } else {
-          self.client.get_tx_out_ext(outpoint)?.is_none()
+          self.read_clients.get()?.get_tx_out_ext(outpoint)?.is_none()
         },
     )
   }
@@ -1943,7 +1971,11 @@ impl Index {
       return Ok(true);
     }
 
-    let Some(info) = self.client.get_raw_transaction_info_ext(outpoint.txid)? else {
+    let Some(info) = self
+      .read_clients
+      .get()?
+      .get_raw_transaction_info_ext(outpoint.txid)?
+    else {
       return Ok(false);
     };
 
@@ -2657,6 +2689,24 @@ impl Index {
 #[cfg(test)]
 mod tests {
   use {super::*, crate::index::testing::Context};
+
+  #[test]
+  fn saturated_read_pool_does_not_block_indexing() {
+    let context = Context::builder().build();
+    let pool = &context.index.read_clients;
+    let mut clients = (0..16).map(|_| pool.get().unwrap()).collect::<Vec<_>>();
+
+    assert!(pool.get_timeout(Duration::from_millis(50)).is_err());
+    context.mine_blocks(1);
+    assert_eq!(context.index.block_count().unwrap(), 2);
+
+    drop(clients.pop());
+    assert_eq!(
+      context.index.get_transaction(Txid::all_zeros()).unwrap(),
+      None
+    );
+    assert_eq!(pool.get().unwrap().get_block_count().unwrap(), 1);
+  }
 
   #[test]
   fn height_limit() {
