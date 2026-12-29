@@ -254,6 +254,10 @@ impl Server {
           post(Self::inscriptions_json).layer(body_limit),
         )
         .route(
+          "/liquidium/inscriptions/indexed",
+          post(Self::indexed_inscriptions).layer(body_limit),
+        )
+        .route(
           "/inscriptions/block/{height}",
           get(Self::inscriptions_in_block),
         )
@@ -1909,6 +1913,33 @@ impl Server {
       } else {
         StatusCode::NOT_FOUND.into_response()
       })
+    })
+  }
+
+  async fn indexed_inscriptions(
+    Extension(server_config): Extension<Arc<ServerConfig>>,
+    Extension(index): Extension<Arc<Index>>,
+    AcceptJson(accept_json): AcceptJson,
+    Json(ids): Json<Vec<InscriptionId>>,
+  ) -> ServerResult {
+    if !accept_json {
+      return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+    server_config.check_batch_limit(ids.len())?;
+
+    task::block_in_place(|| {
+      // Use one snapshot so a block committed mid-batch cannot mix locations
+      // and output balances from different heights.
+      let rtx = index.begin_read()?;
+      let mut response = Vec::with_capacity(ids.len());
+      for id in ids {
+        response.push(
+          index
+            .indexed_inscription(&rtx, id)?
+            .ok_or_not_found(|| format!("inscription {id}"))?,
+        );
+      }
+      Ok(Json(response).into_response())
     })
   }
 
@@ -4286,6 +4317,14 @@ mod tests {
     server.mine_blocks(1);
 
     let inscription_id = InscriptionId { txid, index: 0 };
+
+    let indexed = server.post_json::<Vec<api::IndexedInscription>>(
+      "liquidium/inscriptions/indexed",
+      &[inscription_id],
+    );
+    assert_eq!(indexed[0].satpoint.outpoint, unbound_outpoint());
+    assert_eq!(indexed[0].address, None);
+    assert_eq!(indexed[0].value, None);
 
     server.assert_response_regex(
       format!("/inscription/{inscription_id}"),
@@ -9610,6 +9649,111 @@ next
     server.assert_post_json_error(
       "outputs",
       &vec![OutPoint::null(), OutPoint::null()],
+      StatusCode::BAD_REQUEST,
+      "request for 2 items exceeds batch limit of 1",
+    );
+  }
+
+  #[test]
+  fn indexed_inscriptions_match_indexed_fields_without_core_lookups() {
+    let server = TestServer::builder()
+      .chain(Chain::Regtest)
+      .index_sats()
+      .index_addresses()
+      .build();
+    server.mine_blocks(1);
+    let parent = InscriptionId {
+      txid: server.core.broadcast_tx(TransactionTemplate {
+        inputs: &[(1, 0, 0, inscription("text/plain", "parent").to_witness())],
+        ..default()
+      }),
+      index: 0,
+    };
+    server.mine_blocks(1);
+    let child = InscriptionId {
+      txid: server.core.broadcast_tx(TransactionTemplate {
+        inputs: &[
+          (
+            2,
+            0,
+            0,
+            Inscription {
+              parents: vec![parent.value()],
+              delegate: Some(parent.value()),
+              ..default()
+            }
+            .to_witness(),
+          ),
+          (2, 1, 0, Default::default()),
+        ],
+        ..default()
+      }),
+      index: 0,
+    };
+    server.mine_blocks(1);
+
+    let ids = [child, parent, child];
+    let mut expected = server.post_json::<Vec<serde_json::Value>>("inscriptions", &ids);
+    for info in &mut expected {
+      for key in [
+        "content_length",
+        "content_type",
+        "effective_content_type",
+        "metaprotocol",
+        "properties",
+      ] {
+        info.as_object_mut().unwrap().remove(key);
+      }
+    }
+    let calls = server.core.state().get_raw_transaction_calls;
+    let actual = server.post_json::<Vec<serde_json::Value>>("liquidium/inscriptions/indexed", &ids);
+    assert_eq!(server.core.state().get_raw_transaction_calls, calls);
+    assert_eq!(actual, expected);
+    assert!(actual[1]["address"].is_string());
+    assert!(actual[1]["value"].is_number());
+  }
+
+  #[test]
+  fn indexed_inscriptions_without_address_or_sat_indexes() {
+    let server = TestServer::builder().chain(Chain::Regtest).build();
+    server.mine_blocks(1);
+    let txid = server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[(1, 0, 0, inscription("text/plain", "hello").to_witness())],
+      ..default()
+    });
+    server.mine_blocks(1);
+
+    let id = InscriptionId { txid, index: 0 };
+    let calls = server.core.state().get_raw_transaction_calls;
+    let response =
+      server.post_json::<Vec<api::IndexedInscription>>("liquidium/inscriptions/indexed", &[id]);
+    assert_eq!(server.core.state().get_raw_transaction_calls, calls);
+    assert_eq!(response[0].address, None);
+    assert_eq!(response[0].sat, None);
+    assert_eq!(response[0].value, Some(50 * COIN_VALUE));
+  }
+
+  #[test]
+  fn indexed_inscriptions_respect_batch_limits_and_missing_ids() {
+    let server = TestServer::builder()
+      .server_option("--batch-limit", "1")
+      .build();
+    let path = "liquidium/inscriptions/indexed";
+    let id = inscription_id(1);
+    assert!(
+      server
+        .post_json::<Vec<api::IndexedInscription>>(path, &Vec::<InscriptionId>::new())
+        .is_empty()
+    );
+    server.assert_post_json_error(
+      path,
+      &[id],
+      StatusCode::NOT_FOUND,
+      &format!("inscription {id} not found"),
+    );
+    server.assert_post_json_error(
+      path,
+      &[id, id],
       StatusCode::BAD_REQUEST,
       "request for 2 items exceeds batch limit of 1",
     );

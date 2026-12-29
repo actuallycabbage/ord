@@ -129,6 +129,26 @@ pub struct Inscription {
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct IndexedInscription {
+  pub address: Option<String>,
+  pub charms: Vec<Charm>,
+  pub child_count: u64,
+  pub children: Vec<InscriptionId>,
+  pub fee: u64,
+  pub height: u32,
+  pub id: InscriptionId,
+  pub next: Option<InscriptionId>,
+  pub number: i32,
+  pub parents: Vec<InscriptionId>,
+  pub previous: Option<InscriptionId>,
+  pub rune: Option<SpacedRune>,
+  pub sat: Option<ordinals::Sat>,
+  pub satpoint: SatPoint,
+  pub timestamp: i64,
+  pub value: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct InscriptionRecursive {
   pub charms: Vec<Charm>,
   pub content_type: Option<String>,

@@ -797,7 +797,7 @@ impl Index {
     Ok(())
   }
 
-  fn begin_read(&self) -> Result<rtx::Rtx> {
+  pub(crate) fn begin_read(&self) -> Result<rtx::Rtx> {
     Ok(rtx::Rtx(self.database.begin_read()?))
   }
 
@@ -2383,6 +2383,115 @@ impl Index {
       output,
       inscription,
     )))
+  }
+
+  // Keep this lookup independent of inscription_info: even a delegated
+  // inscription must be served entirely from the batch's index snapshot.
+  pub(crate) fn indexed_inscription(
+    &self,
+    rtx: &rtx::Rtx,
+    id: InscriptionId,
+  ) -> Result<Option<api::IndexedInscription>> {
+    let rtx = &rtx.0;
+    let Some(sequence_number) = rtx
+      .open_table(INSCRIPTION_ID_TO_SEQUENCE_NUMBER)?
+      .get(&id.store())?
+      .map(|guard| guard.value())
+    else {
+      return Ok(None);
+    };
+
+    let entries = rtx.open_table(SEQUENCE_NUMBER_TO_INSCRIPTION_ENTRY)?;
+    let entry = InscriptionEntry::load(entries.get(sequence_number)?.unwrap().value());
+    let satpoint = SatPoint::load(
+      *rtx
+        .open_table(SEQUENCE_NUMBER_TO_SATPOINT)?
+        .get(sequence_number)?
+        .unwrap()
+        .value(),
+    );
+
+    let mut address = None;
+    let mut value = None;
+    let mut charms = entry.charms;
+    let outpoint = satpoint.outpoint;
+
+    // Synthetic outpoints aggregate lost or unbound inscriptions. Their
+    // balances are not the value of an individual inscription's output.
+    if outpoint == OutPoint::null() {
+      Charm::Lost.set(&mut charms);
+    } else if outpoint != unbound_outpoint()
+      && let Some(output) = rtx
+        .open_table(OUTPOINT_TO_UTXO_ENTRY)?
+        .get(&outpoint.store())?
+    {
+      let output = output.value().parse(self);
+      value = Some(output.total_value());
+
+      // The script is only stored when address indexing is enabled.
+      if self.index_addresses {
+        address = self
+          .settings
+          .chain()
+          .address_from_script(Script::from_bytes(output.script_pubkey()))
+          .ok()
+          .map(|address| address.to_string());
+      }
+    }
+
+    let id_at = |number: u32| -> Result<InscriptionId> {
+      Ok(InscriptionEntry::load(entries.get(number)?.unwrap().value()).id)
+    };
+    let previous = sequence_number.checked_sub(1).map(id_at).transpose()?;
+    let next = entries
+      .get(sequence_number + 1)?
+      .map(|guard| InscriptionEntry::load(guard.value()).id);
+
+    let all_children = rtx
+      .open_multimap_table(SEQUENCE_NUMBER_TO_CHILDREN)?
+      .get(sequence_number)?;
+    let child_count = all_children.len();
+    let children = all_children
+      .take(4)
+      .map(|child| id_at(child?.value()))
+      .collect::<Result<Vec<_>>>()?;
+    let parents = entry
+      .parents
+      .iter()
+      .take(4)
+      .copied()
+      .map(id_at)
+      .collect::<Result<Vec<_>>>()?;
+
+    let rune = if let Some(rune_id) = rtx
+      .open_table(SEQUENCE_NUMBER_TO_RUNE_ID)?
+      .get(sequence_number)?
+    {
+      let rune_entries = rtx.open_table(RUNE_ID_TO_RUNE_ENTRY)?;
+      let rune = rune_entries.get(&rune_id.value())?.unwrap();
+      Some(RuneEntry::load(rune.value()).spaced_rune)
+    } else {
+      None
+    };
+
+    Ok(Some(api::IndexedInscription {
+      address,
+      charms: Charm::charms(charms),
+      child_count,
+      children,
+      fee: entry.fee,
+      height: entry.height,
+      id,
+      next,
+      number: entry.inscription_number,
+      parents,
+      previous,
+      rune,
+      sat: entry.sat,
+      satpoint,
+      timestamp: timestamp(entry.timestamp.into()).timestamp(),
+      value,
+    }))
   }
 
   pub fn get_inscription_entry(
