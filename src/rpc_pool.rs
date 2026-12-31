@@ -1,5 +1,7 @@
 use super::*;
 
+pub(crate) const MAX_READ_CLIENTS: u32 = 32;
+
 pub(crate) struct Manager {
   settings: Settings,
 }
@@ -8,7 +10,7 @@ pub(crate) fn new(settings: &Settings) -> Result<r2d2::Pool<Manager>, r2d2::Erro
   // Most commands never need concurrent reads. Open clients on demand and
   // avoid a probe RPC per checkout: the transport reconnects stale sockets.
   r2d2::Pool::builder()
-    .max_size(16)
+    .max_size(MAX_READ_CLIENTS)
     .min_idle(Some(0))
     .connection_timeout(Duration::from_secs(15))
     .test_on_check_out(false)

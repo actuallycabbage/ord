@@ -2254,6 +2254,23 @@ impl Index {
     let output = if satpoint.outpoint == unbound_outpoint() || satpoint.outpoint == OutPoint::null()
     {
       None
+    } else if satpoint.outpoint.txid == entry.id.txid {
+      transaction
+        .output
+        .into_iter()
+        .nth(satpoint.outpoint.vout.into_usize())
+    } else if self.index_addresses
+      && let Some(utxo) = rtx
+        .open_table(OUTPOINT_TO_UTXO_ENTRY)?
+        .get(&satpoint.outpoint.store())?
+    {
+      // A transferred inscription's current output is in the same snapshot as
+      // its satpoint. Only the address index includes the script needed here.
+      let utxo = utxo.value().parse(self);
+      Some(TxOut {
+        value: Amount::from_sat(utxo.total_value()),
+        script_pubkey: ScriptBuf::from_bytes(utxo.script_pubkey().to_vec()),
+      })
     } else {
       let Some(transaction) = self.get_transaction(satpoint.outpoint.txid)? else {
         return Ok(None);
@@ -2803,7 +2820,9 @@ mod tests {
   fn saturated_read_pool_does_not_block_indexing() {
     let context = Context::builder().build();
     let pool = &context.index.read_clients;
-    let mut clients = (0..16).map(|_| pool.get().unwrap()).collect::<Vec<_>>();
+    let mut clients = (0..rpc_pool::MAX_READ_CLIENTS)
+      .map(|_| pool.get().unwrap())
+      .collect::<Vec<_>>();
 
     assert!(pool.get_timeout(Duration::from_millis(50)).is_err());
     context.mine_blocks(1);

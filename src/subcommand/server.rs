@@ -23,6 +23,7 @@ use {
     routing::{get, post},
   },
   axum_server::Handle,
+  futures::{StreamExt, TryStreamExt, stream},
   rust_embed::RustEmbed,
   rustls_acme::{
     AcmeConfig,
@@ -30,7 +31,7 @@ use {
     axum::AxumAcceptor,
     caches::DirCache,
   },
-  tokio_stream::StreamExt,
+  tokio::sync::Semaphore,
   tower_http::{
     compression::CompressionLayer,
     cors::{Any, CorsLayer},
@@ -251,7 +252,11 @@ impl Server {
         .route("/inscriptions", get(Self::inscriptions))
         .route(
           "/inscriptions",
-          post(Self::inscriptions_json).layer(body_limit),
+          post(Self::inscriptions_json)
+            .route_layer(Extension(Arc::new(Semaphore::new(
+              rpc_pool::MAX_READ_CLIENTS as usize,
+            ))))
+            .layer(body_limit),
         )
         .route(
           "/liquidium/inscriptions/indexed",
@@ -1892,28 +1897,41 @@ impl Server {
   async fn inscriptions_json(
     Extension(server_config): Extension<Arc<ServerConfig>>,
     Extension(index): Extension<Arc<Index>>,
+    Extension(workers): Extension<Arc<Semaphore>>,
     AcceptJson(accept_json): AcceptJson,
     Json(inscriptions): Json<Vec<InscriptionId>>,
   ) -> ServerResult {
-    task::block_in_place(|| {
-      Ok(if accept_json {
-        server_config.check_batch_limit(inscriptions.len())?;
+    if !accept_json {
+      return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+    server_config.check_batch_limit(inscriptions.len())?;
 
-        let mut response = Vec::new();
-        for inscription in inscriptions {
-          let query = query::Inscription::Id(inscription);
-          let (info, _, _) = index
-            .inscription_info(query, None)?
-            .ok_or_not_found(|| format!("inscription {query}"))?;
-
-          response.push(info);
+    // Wait for capacity across all batches before occupying a blocking thread.
+    // Keep the permit inside the job so cancellation cannot release it mid-RPC.
+    let response = stream::iter(inscriptions)
+      .map(|id| {
+        let workers = workers.clone();
+        let index = index.clone();
+        async move {
+          let permit = workers.acquire_owned().await.unwrap();
+          task::spawn_blocking(move || {
+            let _permit = permit;
+            let query = query::Inscription::Id(id);
+            let (info, _, _) = index
+              .inscription_info(query, None)?
+              .ok_or_not_found(|| format!("inscription {query}"))?;
+            Ok::<_, ServerError>(info)
+          })
+          .await
+          .map_err(anyhow::Error::from)?
         }
-
-        Json(response).into_response()
-      } else {
-        StatusCode::NOT_FOUND.into_response()
       })
-    })
+      // Preserve input order for both successful results and the first error.
+      .buffered(rpc_pool::MAX_READ_CLIENTS as usize)
+      .try_collect::<Vec<_>>()
+      .await?;
+
+    task::block_in_place(|| Ok(Json(response).into_response()))
   }
 
   async fn indexed_inscriptions(
@@ -9655,6 +9673,49 @@ next
   }
 
   #[test]
+  fn inscriptions_batch_runs_concurrent_lookups_within_worker_limit() {
+    let server = TestServer::builder().chain(Chain::Regtest).build();
+    server.mine_blocks(1);
+    let txid = server.core.broadcast_tx(TransactionTemplate {
+      inputs: &[(1, 0, 0, inscription("text/plain", "hello").to_witness())],
+      ..default()
+    });
+    server.mine_blocks(1);
+    let workers = Arc::new(Semaphore::new(2));
+    let runtime = Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let mut batch = std::pin::pin!(Server::inscriptions_json(
+      Extension(Arc::new(ServerConfig::default())),
+      Extension(server.index.clone()),
+      Extension(workers.clone()),
+      AcceptJson(true),
+      Json(vec![InscriptionId { txid, index: 0 }; 3]),
+    ));
+
+    // Hold Core's replies so neither lookup can finish during the first poll.
+    let state = server.core.state();
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(batch.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(workers.available_permits(), 0);
+    drop(state);
+
+    assert_eq!(runtime.block_on(batch).unwrap().status(), StatusCode::OK);
+    assert_eq!(workers.available_permits(), 2);
+  }
+
+  #[test]
+  fn inscriptions_batch_reports_first_missing_id_in_request_order() {
+    let server = TestServer::new();
+    let first = inscription_id(2);
+    server.assert_post_json_error(
+      "inscriptions",
+      &[first, inscription_id(1)],
+      StatusCode::NOT_FOUND,
+      &format!("inscription {first} not found"),
+    );
+  }
+
+  #[test]
   fn indexed_inscriptions_match_indexed_fields_without_core_lookups() {
     let server = TestServer::builder()
       .chain(Chain::Regtest)
@@ -9693,7 +9754,11 @@ next
     server.mine_blocks(1);
 
     let ids = [child, parent, child];
+    let calls = server.core.state().get_raw_transaction_calls;
     let mut expected = server.post_json::<Vec<serde_json::Value>>("inscriptions", &ids);
+    // Three reveals and two delegate lookups. Neither the original output
+    // nor the transferred parent's output needs a separate transaction RPC.
+    assert_eq!(server.core.state().get_raw_transaction_calls - calls, 5);
     for info in &mut expected {
       for key in [
         "content_length",
