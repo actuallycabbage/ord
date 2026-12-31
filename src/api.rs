@@ -129,6 +129,13 @@ pub struct Inscription {
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct InscriptionWithMetadata {
+  #[serde(flatten)]
+  pub inscription: Inscription,
+  pub metadata: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct IndexedInscription {
   pub address: Option<String>,
   pub charms: Vec<Charm>,

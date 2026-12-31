@@ -215,6 +215,10 @@ impl Server {
         DefaultBodyLimit::max(2 * MEBIBYTE)
       };
 
+      let batch_workers = Extension(Arc::new(Semaphore::new(
+        rpc_pool::MAX_READ_CLIENTS as usize,
+      )));
+
       // non-recursive endpoints
       let router = Router::new()
         .route("/", get(Self::home))
@@ -253,9 +257,13 @@ impl Server {
         .route(
           "/inscriptions",
           post(Self::inscriptions_json)
-            .route_layer(Extension(Arc::new(Semaphore::new(
-              rpc_pool::MAX_READ_CLIENTS as usize,
-            ))))
+            .route_layer(batch_workers.clone())
+            .layer(body_limit),
+        )
+        .route(
+          "/liquidium/inscriptions",
+          post(Self::inscriptions_with_metadata)
+            .route_layer(batch_workers)
             .layer(body_limit),
         )
         .route(
@@ -1901,6 +1909,59 @@ impl Server {
     AcceptJson(accept_json): AcceptJson,
     Json(inscriptions): Json<Vec<InscriptionId>>,
   ) -> ServerResult {
+    Self::inscription_batch(
+      &server_config,
+      index,
+      workers,
+      accept_json,
+      inscriptions,
+      |index, id| {
+        let query = query::Inscription::Id(id);
+        let (info, _, _) = index
+          .inscription_info(query, None)?
+          .ok_or_not_found(|| format!("inscription {query}"))?;
+        Ok(info)
+      },
+    )
+    .await
+  }
+
+  async fn inscriptions_with_metadata(
+    Extension(server_config): Extension<Arc<ServerConfig>>,
+    Extension(index): Extension<Arc<Index>>,
+    Extension(workers): Extension<Arc<Semaphore>>,
+    AcceptJson(accept_json): AcceptJson,
+    Json(ids): Json<Vec<InscriptionId>>,
+  ) -> ServerResult {
+    Self::inscription_batch(
+      &server_config,
+      index,
+      workers,
+      accept_json,
+      ids,
+      |index, id| {
+        // The parsed reveal already contains the metadata. A separate
+        // /r/metadata lookup would fetch the same transaction from Core again.
+        let (inscription, _, reveal) = index
+          .inscription_info(query::Inscription::Id(id), None)?
+          .ok_or_not_found(|| format!("inscription {id}"))?;
+        Ok(api::InscriptionWithMetadata {
+          inscription,
+          metadata: reveal.metadata.map(hex::encode),
+        })
+      },
+    )
+    .await
+  }
+
+  async fn inscription_batch<T: Serialize + Send + 'static>(
+    server_config: &ServerConfig,
+    index: Arc<Index>,
+    workers: Arc<Semaphore>,
+    accept_json: bool,
+    inscriptions: Vec<InscriptionId>,
+    lookup: fn(&Index, InscriptionId) -> ServerResult<T>,
+  ) -> ServerResult {
     if !accept_json {
       return Ok(StatusCode::NOT_FOUND.into_response());
     }
@@ -1916,11 +1977,7 @@ impl Server {
           let permit = workers.acquire_owned().await.unwrap();
           task::spawn_blocking(move || {
             let _permit = permit;
-            let query = query::Inscription::Id(id);
-            let (info, _, _) = index
-              .inscription_info(query, None)?
-              .ok_or_not_found(|| format!("inscription {query}"))?;
-            Ok::<_, ServerError>(info)
+            lookup(&index, id)
           })
           .await
           .map_err(anyhow::Error::from)?
@@ -1934,6 +1991,8 @@ impl Server {
     task::block_in_place(|| Ok(Json(response).into_response()))
   }
 
+  // Liquidium can query locations and balances in bulk without consuming
+  // Core RPC workers. Keep transaction-backed fields out of this endpoint.
   async fn indexed_inscriptions(
     Extension(server_config): Extension<Arc<ServerConfig>>,
     Extension(index): Extension<Arc<Index>>,
@@ -8565,6 +8624,83 @@ next
 
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert_eq!(response.text().unwrap(), "service workers are forbidden");
+  }
+
+  #[test]
+  fn liquidium_inscriptions_include_recursive_metadata_without_extra_rpc_calls() {
+    let server = TestServer::builder().chain(Chain::Regtest).build();
+    server.mine_blocks(2);
+
+    let mut metadata = Vec::new();
+    ciborium::into_writer("liquidium", &mut metadata).unwrap();
+    let with_metadata = InscriptionId {
+      txid: server.core.broadcast_tx(TransactionTemplate {
+        inputs: &[(
+          1,
+          0,
+          0,
+          Inscription {
+            metadata: Some(metadata),
+            ..default()
+          }
+          .to_witness(),
+        )],
+        ..default()
+      }),
+      index: 0,
+    };
+    let without_metadata = InscriptionId {
+      txid: server.core.broadcast_tx(TransactionTemplate {
+        inputs: &[(2, 0, 0, inscription("text/plain", "hello").to_witness())],
+        ..default()
+      }),
+      index: 0,
+    };
+    server.mine_blocks(1);
+
+    let metadata = server.get_json::<String>(format!("/r/metadata/{with_metadata}"));
+    let ids = [with_metadata, without_metadata, with_metadata];
+
+    let before = server.core.state().get_raw_transaction_calls;
+    let mut expected = server.post_json::<Vec<serde_json::Value>>("inscriptions", &ids);
+    let after = server.core.state().get_raw_transaction_calls;
+    expected[0]["metadata"] = serde_json::json!(metadata);
+    expected[1]["metadata"] = serde_json::Value::Null;
+    expected[2]["metadata"] = serde_json::json!(metadata);
+
+    let combined = server.post_json::<Vec<serde_json::Value>>("liquidium/inscriptions", &ids);
+    assert_eq!(combined, expected);
+    assert_eq!(
+      server.core.state().get_raw_transaction_calls - after,
+      after - before
+    );
+  }
+
+  #[test]
+  fn liquidium_inscriptions_respect_batch_limit_and_missing_ids() {
+    let server = TestServer::builder()
+      .server_option("--batch-limit", "1")
+      .build();
+    let id = inscription_id(1);
+
+    let path = "liquidium/inscriptions";
+    assert!(
+      server
+        .post_json::<Vec<serde_json::Value>>(path, &Vec::<InscriptionId>::new())
+        .is_empty()
+    );
+    server.assert_post_json_error(
+      path,
+      &[id],
+      StatusCode::NOT_FOUND,
+      &format!("inscription {id} not found"),
+    );
+    server.assert_post_json_error(
+      path,
+      &[id, id],
+      StatusCode::BAD_REQUEST,
+      "request for 2 items exceeds batch limit of 1",
+    );
   }
 
   #[test]
